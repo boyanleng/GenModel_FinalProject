@@ -58,7 +58,14 @@ print("Selected 10 classes:", SELECTED_CLASSES)
 
 DATA_DIR = "./quickdraw_data"
 os.makedirs(DATA_DIR, exist_ok=True)
+GENERATED_IMAGES_DIR = "./generated_images"
 MAX_SAMPLES_PER_CLASS = 5000  # Adjust based on your compute budget
+
+def save_generated_figure(fig, filename):
+    os.makedirs(GENERATED_IMAGES_DIR, exist_ok=True)
+    filepath = os.path.join(GENERATED_IMAGES_DIR, filename)
+    fig.savefig(filepath, dpi=200, bbox_inches="tight")
+    print(f"Saved generated image grid: {filepath}")
 
 def download_quickdraw_class(category, data_dir=DATA_DIR):
     filename = f"{category}.npy"
@@ -218,7 +225,73 @@ class CondUViT(nn.Module):
         return self.final_conv(image)
 
 
-model = CondUViT(num_classes=NUM_CLASSES).to(device)
+# Original class-conditional U-Net retained as the default backbone.
+class ResBlock(nn.Module):
+    def __init__(self, in_ch, out_ch, cond_dim):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_ch, out_ch, 3, padding=1)
+        self.conv2 = nn.Conv2d(out_ch, out_ch, 3, padding=1)
+        self.norm1 = nn.GroupNorm(8, out_ch)
+        self.norm2 = nn.GroupNorm(8, out_ch)
+        self.cond_proj = nn.Linear(cond_dim, out_ch * 2)
+        self.skip = nn.Conv2d(in_ch, out_ch, 1) if in_ch != out_ch else nn.Identity()
+
+    def forward(self, x, cond):
+        h = F.silu(self.norm1(self.conv1(x)))
+        scale, shift = self.cond_proj(cond).chunk(2, dim=-1)
+        h = h * (1 + scale[:, :, None, None]) + shift[:, :, None, None]
+        h = F.silu(self.norm2(self.conv2(h)))
+        return h + self.skip(x)
+
+
+class CondUNet(nn.Module):
+    def __init__(self, num_classes, base_ch=64, cond_dim=128):
+        super().__init__()
+        self.time_mlp = nn.Sequential(
+            SinusoidalTimeEmb(cond_dim),
+            nn.Linear(cond_dim, cond_dim),
+            nn.SiLU(),
+            nn.Linear(cond_dim, cond_dim),
+        )
+        self.class_emb = nn.Embedding(num_classes + 1, cond_dim)
+
+        self.down1 = ResBlock(1, base_ch, cond_dim)
+        self.pool1 = nn.Conv2d(base_ch, base_ch, 4, 2, 1)
+        self.down2 = ResBlock(base_ch, base_ch * 2, cond_dim)
+        self.pool2 = nn.Conv2d(base_ch * 2, base_ch * 2, 4, 2, 1)
+
+        self.mid = ResBlock(base_ch * 2, base_ch * 2, cond_dim)
+
+        self.up2 = nn.ConvTranspose2d(base_ch * 2, base_ch * 2, 4, 2, 1)
+        self.dec2 = ResBlock(base_ch * 4, base_ch, cond_dim)
+        self.up1 = nn.ConvTranspose2d(base_ch, base_ch, 4, 2, 1)
+        self.dec1 = ResBlock(base_ch * 2, base_ch, cond_dim)
+        self.out = nn.Conv2d(base_ch, 1, 3, padding=1)
+
+    def forward(self, x, t, y):
+        cond = self.time_mlp(t) + self.class_emb(y)
+        d1 = self.down1(x, cond)
+        d2 = self.down2(self.pool1(d1), cond)
+        middle = self.mid(self.pool2(d2), cond)
+        u2 = self.dec2(torch.cat([self.up2(middle), d2], dim=1), cond)
+        u1 = self.dec1(torch.cat([self.up1(u2), d1], dim=1), cond)
+        return self.out(u1)
+
+
+# The U-ViT remains available for experiments using the same training pipeline.
+BACKBONE = "unet"
+
+
+def build_model(num_classes):
+    if BACKBONE == "unet":
+        return CondUNet(num_classes=num_classes)
+    if BACKBONE == "uvit":
+        return CondUViT(num_classes=num_classes)
+    raise ValueError(f"Unknown backbone {BACKBONE!r}; choose 'unet' or 'uvit'.")
+
+
+model = build_model(num_classes=NUM_CLASSES).to(device)
+print(f"Backbone: {BACKBONE}")
 print(f"Model parameters: {sum(p.numel() for p in model.parameters()):,}")
 
 # 3. Training Loop with Training Time Recording
@@ -319,6 +392,7 @@ for cls_idx, cls_name in enumerate(SELECTED_CLASSES):
         ax.set_yticks([])
 plt.suptitle("Class-Conditional Rectified Flow Generation (All 10 Classes)", y=0.995)
 plt.tight_layout()
+save_generated_figure(fig, "rectified_flow_all_classes.png")
 plt.show()
 
 # Demo 2: Generate images for a specific class by name
@@ -333,6 +407,11 @@ def generate_by_class_name(class_name, num_samples=8, sample_N=50, cfg_scale=2.0
         axes[j].axis("off")
     plt.suptitle(f"Generated '{class_name}' (steps={sample_N}, cfg={cfg_scale})")
     plt.tight_layout()
+    class_slug = class_name.replace(" ", "_")
+    save_generated_figure(
+        fig,
+        f"rectified_flow_{class_slug}_steps_{sample_N}_cfg_{cfg_scale:g}.png",
+    )
     plt.show()
 
 # Try changing the class name to any of SELECTED_CLASSES!
@@ -367,7 +446,7 @@ class VPSchedule:
 vp_sched = VPSchedule()
 
 # 5.2 Train Noise Prediction Model (epsilon-theta) for PF-ODE
-pf_model = CondUViT(num_classes=NUM_CLASSES).to(device)
+pf_model = build_model(num_classes=NUM_CLASSES).to(device)
 pf_optimizer = torch.optim.AdamW(pf_model.parameters(), lr=LR, weight_decay=1e-4)
 
 pf_loss_history = []
@@ -484,6 +563,10 @@ for j in range(8):
 
 plt.suptitle(f"Comparison on Class: '{class_name_to_compare}'", fontsize=14, y=0.98)
 plt.tight_layout()
+compare_class_slug = class_name_to_compare.replace(" ", "_")
+save_generated_figure(
+    fig, f"rectified_flow_vs_pf_ode_{compare_class_slug}_cfg_1.7.png"
+)
 plt.show()
 
 # 5.5 Side-by-Side Comparison WITHOUT CFG (cfg_scale = 1.0)
@@ -507,6 +590,9 @@ for j in range(8):
 
 plt.suptitle(f"Comparison WITHOUT CFG on Class: '{class_name_to_compare}'", fontsize=14, y=0.98)
 plt.tight_layout()
+save_generated_figure(
+    fig, f"rectified_flow_vs_pf_ode_{compare_class_slug}_no_cfg.png"
+)
 plt.show()
 
 import torch
@@ -575,7 +661,7 @@ from scipy.linalg import sqrtm
 # Helper function to compute Frechet Distance between two feature distributions
 def compute_frechet_distance(mu1, sigma1, mu2, sigma2, eps=1e-6):
     diff = mu1 - mu2
-    covmean, _ = sqrtm(sigma1.dot(sigma2), disp=False)
+    covmean = sqrtm(sigma1.dot(sigma2))
     if not np.isfinite(covmean).all():
         offset = np.eye(sigma1.shape[0]) * eps
         covmean = sqrtm((sigma1 + offset).dot(sigma2 + offset))
@@ -724,4 +810,5 @@ vis_ax.text(-12, 18, "RF", fontsize=11, fontweight='bold', color='teal')
 vis_ax.text(-12, 46, "PF", fontsize=11, fontweight='bold', color='darkorange')
 
 plt.tight_layout()
+save_generated_figure(fig, "benchmark_metrics_and_sampling_progression.png")
 plt.show()
