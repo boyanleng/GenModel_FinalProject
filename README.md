@@ -64,7 +64,7 @@ One run with the default U-Net (`SEED=42`, 5,000 samples per class, 15 epochs pe
 
 These are measurements from a single run, not guaranteed scores. A separate run with the compact experimental U-ViT performed substantially worse, so the original U-Net remains the default; compare on your hardware before drawing broader conclusions.
 
-U-ViT experiment results are available in this [Colab notebook](https://colab.research.google.com/drive/1nbL8Z-OqV2jXIA0br2cAZIVTlwmB83b0?usp=sharing).
+U-ViT experiment results are available in this [Colab notebook](https://colab.research.google.com/drive/1nbL8Z-OqV2jXIA0br2cAZIVTlwmB83b0?usp=sharing). Performance was worse compared to U-Net workflow, so the results were not included here.
 
 Sketches are sparse, low-texture images, where a local edge alone may not identify the depicted object. The evaluation CNN therefore begins with a 7 × 7 convolution to capture a wider local context. The experimental U-ViT explores the same issue from the generative-model side: attention can relate distant sketch patches, while long skip connections preserve lower-level patch information. This architectural motivation is not a guarantee of better results; compare it with the default U-Net using the benchmark and generated samples.
 
